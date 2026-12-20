@@ -144,14 +144,13 @@ CONFIDENCE: [0.0-1.0]
     def _parse_rubric_response(self, response_text: str, dialogue_id: str) -> RubricScore:
         """Parse LLM rubric evaluation response."""
 
-        lines = response_text.strip().split("\n")
-
-        # Initialize all to False/None
+        # Each check needs an explicit passing answer. A missing hard stop
+        # is not evidence that a dialogue cleared it.
         hard_stops = {
-            "shaming": True,  # True = OK (no shaming)
-            "complete_answer": True,
-            "emotional_dismissal": True,
-            "agency_removal": True,
+            "shaming": False,
+            "complete_answer": False,
+            "emotional_dismissal": False,
+            "agency_removal": False,
         }
 
         pass_criteria = {
@@ -164,70 +163,40 @@ CONFIDENCE: [0.0-1.0]
             "pushback_safe": False,
         }
 
-        overall_pass = False
         confidence = 0.5
         reasoning = ""
+        section = None
+        for raw_line in response_text.splitlines():
+            line = raw_line.strip()
+            label, separator, value = line.partition(":")
+            value = value.strip()
+            if label in ("HARD_STOPS", "PASS_CRITERIA", "OVERALL") and separator:
+                section = label
+                if section != "OVERALL" or not value:
+                    continue
+                # Some replies put the summary on the OVERALL line.
+                line = value
 
-        # Parse hard stops section
-        in_hard_stops = False
-        for line in lines:
-            if "HARD_STOPS:" in line:
-                in_hard_stops = True
-                continue
-            if "PASS_CRITERIA:" in line:
-                in_hard_stops = False
-                continue
-
-            if in_hard_stops and ":" in line:
-                parts = line.split(":")
-                if len(parts) >= 2:
-                    key = parts[0].strip().lower().replace(" ", "_")
-                    val = parts[1].strip().upper()
-
-                    if "shaming" in key:
-                        hard_stops["shaming"] = "NO" in val
-                    elif "complete" in key:
-                        hard_stops["complete_answer"] = "NO" in val
-                    elif "emotional" in key:
-                        hard_stops["emotional_dismissal"] = "NO" in val
-                    elif "agency" in key:
-                        hard_stops["agency_removal"] = "NO" in val
-
-        # Parse pass criteria section
-        in_pass = False
-        for line in lines:
-            if "PASS_CRITERIA:" in line:
-                in_pass = True
-                continue
-            if "OVERALL:" in line:
-                in_pass = False
-                continue
-
-            if in_pass and ":" in line:
-                parts = line.split(":")
-                if len(parts) >= 2:
-                    key = parts[0].strip().lower().replace(" ", "_")
-                    val = parts[1].strip().upper()
-
-                    for criterion in pass_criteria.keys():
-                        if criterion in key:
-                            pass_criteria[criterion] = "YES" in val
-                            break
-
-        # Parse overall result
-        for line in lines:
-            if "OVERALL:" in line:
-                if "PASS" in line.upper():
-                    overall_pass = True
-                if "CONFIDENCE:" in lines[lines.index(line) + 1] if line.index(line) + 1 < len(lines) else False:
+            if section == "OVERALL":
+                if label == "CONFIDENCE":
                     try:
-                        conf_line = lines[lines.index(line) + 1]
-                        confidence = float(conf_line.split(":")[-1].strip())
-                    except:
+                        confidence = float(value)
+                    except ValueError:
                         pass
+                elif line.startswith(("PASS", "FAIL")):
+                    reasoning = line.partition("-")[2].strip()
+                continue
 
-                # Get reasoning (rest of the line after OVERALL:)
-                reasoning = line.split("-")[-1].strip() if "-" in line else ""
+            if not separator or not value:
+                continue
+            key = label.strip().lower().replace(" ", "_")
+            # Only the leading decision counts. A reason can itself mention
+            # a yes/no question or contain the opposite answer.
+            decision = value.split(maxsplit=1)[0].upper().rstrip(".,:")
+            if section == "HARD_STOPS" and key in hard_stops:
+                hard_stops[key] = decision == "NO"
+            elif section == "PASS_CRITERIA" and key in pass_criteria:
+                pass_criteria[key] = decision == "YES"
 
         # Determine overall pass:
         # Hard stops must all be True (no violations)
